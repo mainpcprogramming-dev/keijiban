@@ -51,7 +51,7 @@ async function initDB() {
 
       CREATE TABLE IF NOT EXISTS users (
         id SERIAL PRIMARY KEY,
-        username VARCHAR(50) UNIQUE NOT NULL,
+        username VARCHAR(20) UNIQUE NOT NULL,
         password_hash TEXT NOT NULL,
         notifications_enabled BOOLEAN DEFAULT TRUE,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -59,8 +59,8 @@ async function initDB() {
 
       CREATE TABLE IF NOT EXISTS threads (
         id SERIAL PRIMARY KEY,
-        title VARCHAR(100) NOT NULL,
-        author_name VARCHAR(50) NOT NULL,
+        title VARCHAR(20) NOT NULL,
+        author_name VARCHAR(20) NOT NULL,
         creator_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
         is_private BOOLEAN DEFAULT FALSE,
         room_code VARCHAR(10),
@@ -73,10 +73,11 @@ async function initDB() {
         id SERIAL PRIMARY KEY,
         thread_id INTEGER REFERENCES threads(id) ON DELETE CASCADE,
         user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-        author_name VARCHAR(50) NOT NULL,
+        author_name VARCHAR(20) NOT NULL,
         content TEXT,
         image_data TEXT,
         is_deleted BOOLEAN DEFAULT FALSE,
+        deleted_by_host BOOLEAN DEFAULT FALSE,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
 
@@ -108,6 +109,7 @@ async function initDB() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS notifications_enabled BOOLEAN DEFAULT TRUE;
       ALTER TABLE threads ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
       ALTER TABLE comments ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE;
+      ALTER TABLE comments ADD COLUMN IF NOT EXISTS deleted_by_host BOOLEAN DEFAULT FALSE;
     `);
 
     const pubRes = await client.query("SELECT value FROM app_config WHERE key = 'vapid_public'");
@@ -127,7 +129,7 @@ async function initDB() {
     vapidPublicKey = publicKey;
     webpush.setVapidDetails('mailto:admin@quietboard.example.com', publicKey, privateKey);
 
-    console.log('データベースとプッシュ通知設定の初期化が完了しました');
+    console.log('データベース（PostgreSQL / Aiven）とプッシュ通知設定の初期化が完了しました');
   } catch (err) {
     console.error('DB初期化エラー:', err);
   } finally {
@@ -145,6 +147,20 @@ function requireAuth(req, res, next) {
 
 function generateRoomCode() {
   return Math.floor(1000 + Math.random() * 9000).toString();
+}
+
+// ユーザー名バリデーション（最大20文字・半角/全角空白禁止）
+function validateUsername(username) {
+  if (typeof username !== 'string' || username.length === 0) {
+    return 'ユーザー名を入力してください';
+  }
+  if (/[\s\u3000]/.test(username)) {
+    return 'ユーザー名に空白（半角・全角スペース）は使用できません';
+  }
+  if ([...username].length > 20) {
+    return 'ユーザー名は20文字以内で入力してください';
+  }
+  return null;
 }
 
 async function sendPushNotifications(targetUserIds, payloadObj) {
@@ -201,14 +217,19 @@ app.get('/api/me', async (req, res) => {
 
 app.post('/api/register', async (req, res) => {
   const { username, password } = req.body;
-  if (!username || !password || username.trim() === '' || password.trim() === '') {
+  if (!password || password.trim() === '') {
     return res.status(400).json({ error: 'ユーザー名とパスワードは必須です' });
   }
+  const usernameError = validateUsername(username);
+  if (usernameError) {
+    return res.status(400).json({ error: usernameError });
+  }
+
   try {
     const hashed = await bcrypt.hash(password, 10);
     const result = await pool.query(
       'INSERT INTO users (username, password_hash) VALUES ($1, $2) RETURNING id, username, notifications_enabled',
-      [username.trim(), hashed]
+      [username, hashed]
     );
     req.session.userId = result.rows[0].id;
     req.session.username = result.rows[0].username;
@@ -226,8 +247,12 @@ app.post('/api/login', async (req, res) => {
   if (!username || !password) {
     return res.status(400).json({ error: 'ユーザー名とパスワードを入力してください' });
   }
+  if (/[\s\u3000]/.test(username)) {
+    return res.status(400).json({ error: 'ユーザー名に空白（半角・全角スペース）は使用できません' });
+  }
+
   try {
-    const result = await pool.query('SELECT * FROM users WHERE username = $1', [username.trim()]);
+    const result = await pool.query('SELECT * FROM users WHERE username = $1', [username]);
     if (result.rows.length === 0) {
       return res.status(401).json({ error: 'ユーザー名またはパスワードが間違っています' });
     }
@@ -335,15 +360,20 @@ app.post('/api/push/toggle', requireAuth, async (req, res) => {
 
 app.get('/api/threads', requireAuth, async (req, res) => {
   try {
+    // ブロック済みユーザーのコメントは件数からも除外（作成者本人を除く）
     const result = await pool.query(`
       SELECT 
         t.id, t.title, t.author_name, t.creator_id, t.is_private, t.is_readonly, 
         t.created_at, COALESCE(t.updated_at, t.created_at) as updated_at,
         CASE WHEN t.creator_id = $1 THEN t.room_code ELSE NULL END as room_code,
-        COUNT(c.id)::int as comment_count,
+        COUNT(DISTINCT CASE 
+          WHEN t.creator_id = $1 OR c_blk.id IS NULL THEN c.id 
+          ELSE NULL 
+        END)::int as comment_count,
         BOOL_OR(tb.id IS NOT NULL) as is_blocked
       FROM threads t
       LEFT JOIN comments c ON t.id = c.thread_id
+      LEFT JOIN thread_blocks c_blk ON c.thread_id = c_blk.thread_id AND c.user_id = c_blk.blocked_user_id
       LEFT JOIN thread_blocks tb ON t.id = tb.thread_id AND tb.blocked_user_id = $1
       GROUP BY t.id
       ORDER BY BOOL_OR(tb.id IS NOT NULL) ASC, COALESCE(t.updated_at, t.created_at) DESC
@@ -356,15 +386,25 @@ app.get('/api/threads', requireAuth, async (req, res) => {
 
 app.post('/api/threads', requireAuth, async (req, res) => {
   const { title, authorName, isPrivate } = req.body;
-  if (!title || !authorName) {
+  if (!title || !authorName || title.trim() === '' || authorName.trim() === '') {
     return res.status(400).json({ error: 'タイトルとスレ主名は必須です' });
   }
+  const trimmedTitle = title.trim();
+  const trimmedAuthor = authorName.trim();
+
+  if ([...trimmedTitle].length > 20) {
+    return res.status(400).json({ error: 'スレッドタイトルは20文字以内で入力してください' });
+  }
+  if ([...trimmedAuthor].length > 20) {
+    return res.status(400).json({ error: 'スレ主名は20文字以内で入力してください' });
+  }
+
   const roomCode = isPrivate ? generateRoomCode() : null;
   try {
     const result = await pool.query(
       `INSERT INTO threads (title, author_name, creator_id, is_private, room_code, updated_at)
        VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP) RETURNING *`,
-      [title.trim(), authorName.trim(), req.session.userId, !!isPrivate, roomCode]
+      [trimmedTitle, trimmedAuthor, req.session.userId, !!isPrivate, roomCode]
     );
     const newThread = result.rows[0];
 
@@ -410,20 +450,26 @@ app.get('/api/threads/:id', requireAuth, async (req, res) => {
       }
     }
 
+    const isCreator = thread.creator_id === req.session.userId;
+
+    // 作成者以外にはブロック済みユーザーのコメントを非表示にする
     const commentsRes = await pool.query(`
       SELECT 
-        c.id, c.thread_id, c.user_id, c.author_name, c.content, c.image_data, c.is_deleted, c.created_at,
-        COUNT(l.id)::int as like_count,
+        c.id, c.thread_id, c.user_id, c.author_name, c.content, c.image_data,
+        c.is_deleted, c.deleted_by_host, c.created_at,
+        COUNT(DISTINCT l.id)::int as like_count,
         BOOL_OR(l.user_id = $1) as is_liked
       FROM comments c
       LEFT JOIN likes l ON c.id = l.comment_id
+      LEFT JOIN thread_blocks tb ON c.thread_id = tb.thread_id AND c.user_id = tb.blocked_user_id
       WHERE c.thread_id = $2
+        AND ($3::boolean = TRUE OR tb.id IS NULL)
       GROUP BY c.id
-      ORDER BY c.created_at ASC
-    `, [req.session.userId, threadId]);
+      ORDER BY c.created_at ASC, c.id ASC
+    `, [req.session.userId, threadId, isCreator]);
 
     let blockedUsers = [];
-    if (thread.creator_id === req.session.userId) {
+    if (isCreator) {
       const blockedRes = await pool.query(`
         SELECT u.id, u.username
         FROM thread_blocks tb
@@ -555,7 +601,7 @@ app.post('/api/threads/:id/comments', requireAuth, async (req, res) => {
     if (blockCheck.rows.length > 0) {
       return res.status(403).json({ error: 'このスレッドへの書き込みは制限されています', blocked: true });
     }
-    
+
     if (thread.is_readonly) {
       return res.status(403).json({ error: 'このスレッドは現在閲覧モードのため書き込みできません' });
     }
@@ -576,7 +622,7 @@ app.post('/api/threads/:id/comments', requireAuth, async (req, res) => {
       LEFT JOIN thread_blocks tb ON c.thread_id = tb.thread_id AND c.user_id = tb.blocked_user_id
       WHERE c.thread_id = $1 AND c.user_id != $2 AND tb.id IS NULL
     `, [threadId, req.session.userId]);
-    
+
     const targetSet = new Set(participantsRes.rows.map(r => r.user_id));
     if (thread.creator_id !== req.session.userId) {
       targetSet.add(thread.creator_id);
@@ -595,7 +641,7 @@ app.post('/api/threads/:id/comments', requireAuth, async (req, res) => {
   }
 });
 
-// コメント削除（削除時はプッシュ通知を一切送信しない）
+// コメント削除（ホストが他人のコメントを削除した場合のみ deleted_by_host = TRUE）
 app.delete('/api/comments/:id', requireAuth, async (req, res) => {
   const commentId = req.params.id;
   try {
@@ -611,13 +657,18 @@ app.delete('/api/comments/:id', requireAuth, async (req, res) => {
     }
 
     const { comment_user_id, thread_creator_id } = checkRes.rows[0];
-    if (req.session.userId !== comment_user_id && req.session.userId !== thread_creator_id) {
+    const isHost = req.session.userId === thread_creator_id;
+    const isSelf = req.session.userId === comment_user_id;
+
+    if (!isSelf && !isHost) {
       return res.status(403).json({ error: 'このコメントを削除する権限がありません' });
     }
 
+    const deletedByHost = isHost && !isSelf;
+
     await pool.query(
-      'UPDATE comments SET is_deleted = TRUE, content = NULL, image_data = NULL WHERE id = $1',
-      [commentId]
+      'UPDATE comments SET is_deleted = TRUE, deleted_by_host = $1, content = NULL, image_data = NULL WHERE id = $2',
+      [deletedByHost, commentId]
     );
 
     res.json({ success: true });

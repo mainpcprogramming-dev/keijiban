@@ -48,6 +48,17 @@ function markThreadAsSeen(threadId, updatedAt) {
 }
 
 window.addEventListener('DOMContentLoaded', async () => {
+  // ユーザー名入力時に半角・全角空白が入力されたら即座に除去
+  const authUsernameInput = document.getElementById('auth-username');
+  if (authUsernameInput) {
+    authUsernameInput.addEventListener('input', () => {
+      const cleaned = authUsernameInput.value.replace(/[\s\u3000]/g, '');
+      if (authUsernameInput.value !== cleaned) {
+        authUsernameInput.value = cleaned;
+      }
+    });
+  }
+
   const res = await fetch('/api/me');
   const data = await res.json();
   if (data.loggedIn) {
@@ -151,6 +162,15 @@ async function handleAuth(e) {
   const password = document.getElementById('auth-password').value;
   const errorEl = document.getElementById('auth-error');
   errorEl.textContent = '';
+
+  if (/[\s\u3000]/.test(username)) {
+    errorEl.textContent = 'ユーザー名に空白（半角・全角スペース）は使用できません';
+    return;
+  }
+  if ([...username].length > 20) {
+    errorEl.textContent = 'ユーザー名は20文字以内で入力してください';
+    return;
+  }
 
   const endpoint = authMode === 'login' ? '/api/login' : '/api/register';
   const res = await fetch(endpoint, {
@@ -455,6 +475,15 @@ async function createThread(e) {
   const authorName = document.getElementById('thread-author').value;
   const isPrivate = document.getElementById('thread-private').checked;
 
+  if ([...title.trim()].length > 20) {
+    alert('スレッドタイトルは20文字以内で入力してください。');
+    return;
+  }
+  if ([...authorName.trim()].length > 20) {
+    alert('スレ主名は20文字以内で入力してください。');
+    return;
+  }
+
   const res = await fetch('/api/threads', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -560,6 +589,7 @@ async function loadThreadDetail(threadId, code = null, isAutoPoll = false) {
     comments: data.comments.map(c => ({
       id: c.id,
       is_deleted: c.is_deleted,
+      deleted_by_host: c.deleted_by_host,
       like_count: c.like_count,
       is_liked: c.is_liked
     }))
@@ -589,6 +619,19 @@ async function loadThreadDetail(threadId, code = null, isAutoPoll = false) {
   }
 
   return true;
+}
+
+// URL部分のみを青色リンクに変換する（それ以外のコメント文字は一切色を変えない）
+function formatCommentContent(str) {
+  if (!str) return '';
+  const escaped = escapeHtml(str);
+  return escaped.replace(/(https?:\/\/[^\s<>"' ]+)/g, (match) => {
+    // 末尾に句読点や閉じ括弧がくっついている場合はURL本体から切り離す
+    const urlMatch = match.match(/^(https?:\/\/[^\s<>"' 。、！？）」』】\)]+)([。、！？）」』】\)]*)$/);
+    const cleanUrl = urlMatch ? urlMatch[1] : match;
+    const trailing = urlMatch ? urlMatch[2] : '';
+    return `<a href="${cleanUrl}" class="comment-link" target="_blank" rel="noopener noreferrer">${cleanUrl}</a>${trailing}`;
+  });
 }
 
 function renderThreadDetail(data) {
@@ -649,12 +692,16 @@ function renderThreadDetail(data) {
       : '';
 
     if (c.is_deleted) {
+      const deletedText = c.deleted_by_host
+        ? 'ホストがメッセージを削除しました'
+        : 'メッセージを削除しました';
+
       card.innerHTML = `
         <div class="comment-header">
           <span class="comment-author">${escapeHtml(displayAuthor)}</span>
           <span>${dateStr}</span>
         </div>
-        <div class="deleted-message">メッセージが削除されました</div>
+        <div class="deleted-message">${deletedText}</div>
         ${blockButtonHtml ? `<div class="comment-footer"><span></span><div class="comment-actions-right">${blockButtonHtml}</div></div>` : ''}
       `;
     } else {
@@ -663,7 +710,7 @@ function renderThreadDetail(data) {
           <span class="comment-author">${escapeHtml(displayAuthor)}</span>
           <span>${dateStr}</span>
         </div>
-        ${c.content ? `<div class="comment-body">${escapeHtml(c.content)}</div>` : ''}
+        ${c.content ? `<div class="comment-body">${formatCommentContent(c.content)}</div>` : ''}
         ${c.image_data ? `<img src="${c.image_data}" class="comment-image" alt="添付画像" onclick="openImageLightbox(this.src)">` : ''}
         <div class="comment-footer">
           <button class="like-btn ${c.is_liked ? 'liked' : ''}" onclick="toggleLike(${c.id})">
@@ -682,7 +729,7 @@ function renderThreadDetail(data) {
 }
 
 async function blockUser(targetUserId, targetUsername) {
-  if (!confirm(`「${targetUsername}」さんをこのスレッドからブロックしますか？\nブロックされたユーザーはこのスレッドを開けなくなります。`)) {
+  if (!confirm(`「${targetUsername}」さんをこのスレッドからブロックしますか？\nブロックされたユーザーはこのスレッドを開けなくなり、他の閲覧者からもこのユーザーのコメントが非表示になります。`)) {
     return;
   }
   const res = await fetch(`/api/threads/${currentThreadId}/block`, {
@@ -724,7 +771,7 @@ function closeBlockedUsersModal() {
 }
 
 async function unblockUser(targetUserId, targetUsername) {
-  if (!confirm(`「${targetUsername}」さんのブロックを解除しますか？`)) return;
+  if (!confirm(`「${targetUsername}」さんのブロックを解除しますか？\n解除すると、このユーザーのコメントがすべてのユーザーに再び表示されます。`)) return;
   const res = await fetch(`/api/threads/${currentThreadId}/block/${targetUserId}`, { method: 'DELETE' });
   if (res.ok) {
     closeBlockedUsersModal();
@@ -945,7 +992,6 @@ function buildCustomLightbox() {
     }
   });
 
-  // PCマウス操作
   img.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
     e.preventDefault();
@@ -996,7 +1042,6 @@ function buildCustomLightbox() {
     updateLightboxTransform();
   }, { passive: false });
 
-  // スマホタッチ操作：ピンチズームしながら同時に移動（焦点追従＋2本指パン）
   const handleTouchStart = (e) => {
     e.stopPropagation();
     img.style.transition = 'none';
@@ -1040,17 +1085,14 @@ function buildCustomLightbox() {
       const dist = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
       const newScale = Math.min(4.5, Math.max(1, lbInitialScale * (dist / lbInitialPinchDist)));
 
-      // 現在の2本指の重心座標
       const currentCenterX = (t0.clientX + t1.clientX) / 2;
       const currentCenterY = (t0.clientY + t1.clientY) / 2;
 
-      // 画面中央からのオフセット
       const screenCenterX = window.innerWidth / 2;
       const screenCenterY = window.innerHeight / 2;
       const focalX = lbInitialPinchCenterX - screenCenterX;
       const focalY = lbInitialPinchCenterY - screenCenterY;
 
-      // 拡大倍率の変化に伴う焦点のズレ補正 ＋ 2本指自体の移動量を加算
       const scaleRatio = newScale / lbInitialScale;
       const panDx = currentCenterX - lbInitialPinchCenterX;
       const panDy = currentCenterY - lbInitialPinchCenterY;
@@ -1069,7 +1111,6 @@ function buildCustomLightbox() {
 
   const handleTouchEnd = (e) => {
     if (e.touches.length === 1) {
-      // 2本指から1本指になった瞬間に、残った1本指の現在位置を基準に再セット（ワープ防止）
       lbInitialPinchDist = 0;
       lbStartX = e.touches[0].clientX - lbTranslateX;
       lbStartY = e.touches[0].clientY - lbTranslateY;
@@ -1085,7 +1126,6 @@ function buildCustomLightbox() {
     }
   };
 
-  // ズームして画像が画面いっぱいに広がった状態でも操作できるよう modal 全体でタッチを受け取る
   modal.addEventListener('touchstart', handleTouchStart, { passive: true });
   modal.addEventListener('touchmove', handleTouchMove, { passive: false });
   modal.addEventListener('touchend', handleTouchEnd, { passive: true });
@@ -1127,6 +1167,7 @@ document.addEventListener('keydown', (e) => {
     closeImageLightbox();
   }
 });
+
 // ==========================================
 // いいね押下時の上部ジャンプ完全防止（スクロール追従型）
 // ==========================================
@@ -1137,18 +1178,14 @@ document.addEventListener('keydown', (e) => {
     const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
 
     if (url.includes('/like') && options && options.method && options.method.toUpperCase() === 'POST') {
-      // ユーザーが現在見ているスクロール位置（ユーザーが動かしたらその位置に更新する）
       let targetScrollY = window.scrollY;
       let isRestoring = false;
       const docHeight = document.documentElement.scrollHeight;
 
-      // 再描画の瞬間にページ高さが縮んで上へ押し上げられるのを防ぐため高さを一時保持
       document.body.style.minHeight = Math.max(docHeight, targetScrollY + window.innerHeight) + 'px';
 
-      // ユーザー自身のスクロール操作で位置が変わった場合は、それを「新しい正しい位置」として記憶する
       const onScroll = () => {
         if (isRestoring) return;
-        // 突然0（一番上）に飛んだ場合はブラウザの強制リセットなので無視し、それ以外の移動は追従する
         if (window.scrollY > 0 || targetScrollY < 150) {
           targetScrollY = window.scrollY;
         }
@@ -1156,7 +1193,6 @@ document.addEventListener('keydown', (e) => {
 
       window.addEventListener('scroll', onScroll, { passive: true });
 
-      // DOM書き換え（コメント一覧の再描画）が起きた瞬間だけ、記憶している最新位置へ復元する
       const observer = new MutationObserver(() => {
         if (Math.abs(window.scrollY - targetScrollY) > 5) {
           isRestoring = true;

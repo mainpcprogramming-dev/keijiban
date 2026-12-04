@@ -33,8 +33,8 @@
 
         <form id="auth-form" onsubmit="handleAuth(event)">
           <div class="form-group">
-            <label for="auth-username">ユーザー名</label>
-            <input type="text" id="auth-username" required placeholder="ユーザー名を入力">
+            <label for="auth-username">ユーザー名（最大20文字・空白不可）</label>
+            <input type="text" id="auth-username" required maxlength="20" placeholder="ユーザー名を入力（空白なし・20文字以内）">
           </div>
           <div class="form-group">
             <label for="auth-password">パスワード</label>
@@ -53,12 +53,12 @@
           <h2>新しいスレッドを立てる</h2>
           <form id="create-thread-form" onsubmit="createThread(event)">
             <div class="form-group">
-              <label for="thread-title">スレッドタイトル</label>
-              <input type="text" id="thread-title" required maxlength="100" placeholder="例：読書感想を語り合う部屋">
+              <label for="thread-title">スレッドタイトル（最大20文字）</label>
+              <input type="text" id="thread-title" required maxlength="20" placeholder="例：読書感想を語り合う部屋">
             </div>
             <div class="form-group">
-              <label for="thread-author">スレ主名（表示名）</label>
-              <input type="text" id="thread-author" required maxlength="50" placeholder="名前を入力">
+              <label for="thread-author">スレ主名（表示名・最大20文字）</label>
+              <input type="text" id="thread-author" required maxlength="20" placeholder="名前を入力">
             </div>
             <div class="form-group checkbox-group">
               <input type="checkbox" id="thread-private">
@@ -76,6 +76,7 @@
             </div>
             <div class="update-info-scroll">
               <ul class="update-info-list">
+                <li><strong>2026/12/04</strong> 名前とスレッド名の文字数制限を追加、URLにハイパーリンクの追加、スレッド作成者以外にブロックされたユーザーコメントの非表示になるよう変更しました</li>
                 <li><strong>2026/11/22</strong> コメントにいいねを押した時にスレッドTOPに移動されてしまってたので、画面スクロール位置リセット不具合の修正を行いました。</li>
                 <li><strong>2026/11/18</strong> スレッド内の画像をタップすると全画面で大きく表示され、ズーム（拡大・縮小）できる機能を追加しました。右上の「✕」ボタンで閉じることができます。</li>
                 <li><strong>2026/11/17</strong> 利用中のDBを「Neon」から「Aiven」に変更しました。データ転送容量毎月100GBに変更されました。</li>
